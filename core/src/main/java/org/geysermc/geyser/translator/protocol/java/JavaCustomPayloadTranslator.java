@@ -28,6 +28,7 @@ package org.geysermc.geyser.translator.protocol.java;
 import com.google.common.base.Charsets;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import org.cloudburstmc.protocol.bedrock.packet.ScriptMessagePacket;
 import org.cloudburstmc.protocol.bedrock.packet.TransferPacket;
 import org.cloudburstmc.protocol.bedrock.packet.UnknownPacket;
 import org.geysermc.cumulus.Forms;
@@ -42,12 +43,14 @@ import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.GeyserLogger;
 import org.geysermc.geyser.api.network.AuthType;
 import org.geysermc.geyser.session.GeyserSession;
+import org.geysermc.geyser.session.cache.PluginChannelCache;
 import org.geysermc.geyser.translator.protocol.PacketTranslator;
 import org.geysermc.geyser.translator.protocol.Translator;
 import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundCustomPayloadPacket;
 import org.geysermc.mcprotocollib.protocol.packet.common.serverbound.ServerboundCustomPayloadPacket;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 @Translator(packet = ClientboundCustomPayloadPacket.class)
 public class JavaCustomPayloadTranslator extends PacketTranslator<ClientboundCustomPayloadPacket> {
@@ -55,11 +58,12 @@ public class JavaCustomPayloadTranslator extends PacketTranslator<ClientboundCus
 
     @Override
     public void translate(GeyserSession session, ClientboundCustomPayloadPacket packet) {
+        String channel = packet.getChannel().asString();
+
         if (session.getGeyser().config().java().authType() != AuthType.FLOODGATE) {
+            forwardToBedrock(session, channel, packet.getData());
             return;
         }
-
-        String channel = packet.getChannel().asString();
 
         if (channel.equals(Constants.PLUGIN_MESSAGE)) {
             ByteBuf buf = Unpooled.wrappedBuffer(packet.getData());
@@ -146,6 +150,33 @@ public class JavaCustomPayloadTranslator extends PacketTranslator<ClientboundCus
 
                 session.sendUpstreamPacket(toSend);
             });
+            default -> forwardToBedrock(session, channel, packet.getData());
         }
+    }
+
+    /**
+     * Passes a custom payload from the Java server on to the Bedrock client.
+     * This only happens if enabled in the config, the client announced that it can receive them,
+     * and the channel is not one that Geyser uses itself.
+     */
+    private static void forwardToBedrock(GeyserSession session, String channel, byte[] data) {
+        if (!session.getGeyser().config().java().sendCustomPackets()) {
+            return;
+        }
+
+        if (!session.getPluginChannelCache().isAnnounced() || PluginChannelCache.isBlocked(channel)) {
+            return;
+        }
+
+        if (data.length > PluginChannelCache.MAX_PAYLOAD_BYTES) {
+            return;
+        }
+
+        session.ensureInEventLoop(() -> {
+            ScriptMessagePacket toSend = new ScriptMessagePacket();
+            toSend.setChannel(channel);
+            toSend.setMessage(Base64.getEncoder().encodeToString(data));
+            session.sendUpstreamPacket(toSend);
+        });
     }
 }

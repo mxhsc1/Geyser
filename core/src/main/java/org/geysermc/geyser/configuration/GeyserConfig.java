@@ -348,6 +348,10 @@ public interface GeyserConfig {
         void authType(AuthType authType);
         boolean forwardHostname();
 
+        @Comment("Whether to forward custom packets such as those from a mod/plugin sent by the java server to bedrock clients.")
+        @DefaultBoolean(true)
+        boolean sendCustomPackets();
+
         @Override
         @Exclude
         default String minecraftVersion() {

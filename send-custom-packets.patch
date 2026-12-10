@@ -1,0 +1,346 @@
+diff --git a/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java b/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java
+index c028aa9..6692a24 100644
+--- a/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java
++++ b/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java
+@@ -348,6 +348,10 @@ public interface GeyserConfig {
+         void authType(AuthType authType);
+         boolean forwardHostname();
+ 
++        @Comment("Whether to forward custom packets such as those from a mod/plugin sent by the java server to bedrock clients.")
++        @DefaultBoolean(true)
++        boolean sendCustomPackets();
++
+         @Override
+         @Exclude
+         default String minecraftVersion() {
+diff --git a/core/src/main/java/org/geysermc/geyser/network/bedrock/CodecProcessor.java b/core/src/main/java/org/geysermc/geyser/network/bedrock/CodecProcessor.java
+index 3a86ff5..2d6273b 100644
+--- a/core/src/main/java/org/geysermc/geyser/network/bedrock/CodecProcessor.java
++++ b/core/src/main/java/org/geysermc/geyser/network/bedrock/CodecProcessor.java
+@@ -77,7 +77,6 @@ import org.cloudburstmc.protocol.bedrock.packet.PlayerHotbarPacket;
+ import org.cloudburstmc.protocol.bedrock.packet.PlayerSkinPacket;
+ import org.cloudburstmc.protocol.bedrock.packet.PurchaseReceiptPacket;
+ import org.cloudburstmc.protocol.bedrock.packet.RefreshEntitlementsPacket;
+-import org.cloudburstmc.protocol.bedrock.packet.ScriptMessagePacket;
+ import org.cloudburstmc.protocol.bedrock.packet.ServerboundMatchmakingCancelPacket;
+ import org.cloudburstmc.protocol.bedrock.packet.SetEntityDataPacket;
+ import org.cloudburstmc.protocol.bedrock.packet.SetEntityLinkPacket;
+@@ -276,7 +275,6 @@ public class CodecProcessor {
+             // Illegal bidirectional packets
+             .updateSerializer(DebugInfoPacket.class, ILLEGAL_SERIALIZER)
+             .updateSerializer(EditorNetworkPacket.class, ILLEGAL_SERIALIZER)
+-            .updateSerializer(ScriptMessagePacket.class, ILLEGAL_SERIALIZER)
+ 
+             // Ignored serverbound packets
+             .updateSerializer(ClientToServerHandshakePacket.class, IGNORED_SERIALIZER)
+diff --git a/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java b/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java
+index 6f9dd73..e83046c 100644
+--- a/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java
++++ b/core/src/main/java/org/geysermc/geyser/session/GeyserSession.java
+@@ -184,6 +184,7 @@ import org.geysermc.geyser.session.cache.FormCache;
+ import org.geysermc.geyser.session.cache.InputCache;
+ import org.geysermc.geyser.session.cache.LodestoneCache;
+ import org.geysermc.geyser.session.cache.PistonCache;
++import org.geysermc.geyser.session.cache.PluginChannelCache;
+ import org.geysermc.geyser.session.cache.PreferencesCache;
+ import org.geysermc.geyser.session.cache.SkullCache;
+ import org.geysermc.geyser.session.cache.StructureBlockCache;
+@@ -313,6 +314,7 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
+     private final InputCache inputCache;
+     private final LodestoneCache lodestoneCache;
+     private final PistonCache pistonCache;
++    private final PluginChannelCache pluginChannelCache = new PluginChannelCache();
+     private final PreferencesCache preferencesCache;
+     @Accessors(fluent = true)
+     private final JavaRegistryProvider javaRegistries;
+diff --git a/core/src/main/java/org/geysermc/geyser/session/cache/PluginChannelCache.java b/core/src/main/java/org/geysermc/geyser/session/cache/PluginChannelCache.java
+new file mode 100644
+index 0000000..350d1c6
+--- /dev/null
++++ b/core/src/main/java/org/geysermc/geyser/session/cache/PluginChannelCache.java
+@@ -0,0 +1,105 @@
++/*
++ * Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ *
++ * @author GeyserMC
++ * @link https://github.com/GeyserMC/Geyser
++ */
++
++package org.geysermc.geyser.session.cache;
++
++import net.kyori.adventure.key.Key;
++import org.geysermc.erosion.Constants;
++
++import java.util.Collection;
++import java.util.HashSet;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Keeps track of custom payload (plugin message) forwarding for one Bedrock session.
++ * <p>
++ * Nothing is sent to a Bedrock client until it has announced itself by sending {@link #REGISTER_CHANNEL}.
++ * Clients that never do this, such as vanilla Bedrock clients, are not affected.
++ */
++public final class PluginChannelCache {
++
++    /**
++     * Bedrock script message channel a client uses to announce itself and to register channels.
++     * The value is a newline separated list of channel ids.
++     */
++    public static final String REGISTER_CHANNEL = "geyser:register_channels";
++
++    /**
++     * The maximum size of a serverbound custom payload in Java Edition.
++     */
++    public static final int MAX_PAYLOAD_BYTES = 32767;
++
++    /**
++     * Namespaces that belong to Geyser, Floodgate, the vanilla protocol or proxies.
++     * Messages on these are never forwarded, in either direction.
++     */
++    private static final Set<String> BLOCKED_NAMESPACES = Set.of(
++        "minecraft", "geyser", "floodgate", "erosion", "bungeecord", "velocity"
++    );
++
++    private final Set<String> registered = ConcurrentHashMap.newKeySet();
++    private volatile boolean announced;
++
++    public static boolean isBlocked(String channel) {
++        if (!Key.parseable(channel)) {
++            return true;
++        }
++        return channel.equals(Constants.PLUGIN_MESSAGE) || BLOCKED_NAMESPACES.contains(Key.key(channel).namespace());
++    }
++
++    /**
++     * Marks the client as able to receive forwarded custom payloads.
++     */
++    public void announce() {
++        announced = true;
++    }
++
++    public boolean isAnnounced() {
++        return announced;
++    }
++
++    /**
++     * Registers the requested channels that are not blocked.
++     *
++     * @return the channels that were not registered before
++     */
++    public Set<String> register(Collection<String> requested) {
++        Set<String> added = new HashSet<>();
++        for (String channel : requested) {
++            if (!isBlocked(channel) && registered.add(channel)) {
++                added.add(channel);
++            }
++        }
++        return added;
++    }
++
++    /**
++     * @return whether the client may send on this channel
++     */
++    public boolean isRegistered(String channel) {
++        return registered.contains(channel);
++    }
++}
+diff --git a/core/src/main/java/org/geysermc/geyser/translator/protocol/bedrock/BedrockScriptMessageTranslator.java b/core/src/main/java/org/geysermc/geyser/translator/protocol/bedrock/BedrockScriptMessageTranslator.java
+new file mode 100644
+index 0000000..b14c286
+--- /dev/null
++++ b/core/src/main/java/org/geysermc/geyser/translator/protocol/bedrock/BedrockScriptMessageTranslator.java
+@@ -0,0 +1,97 @@
++/*
++ * Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ *
++ * @author GeyserMC
++ * @link https://github.com/GeyserMC/Geyser
++ */
++
++package org.geysermc.geyser.translator.protocol.bedrock;
++
++import net.kyori.adventure.key.Key;
++import org.cloudburstmc.protocol.bedrock.packet.ScriptMessagePacket;
++import org.geysermc.geyser.session.GeyserSession;
++import org.geysermc.geyser.session.cache.PluginChannelCache;
++import org.geysermc.geyser.translator.protocol.PacketTranslator;
++import org.geysermc.geyser.translator.protocol.Translator;
++import org.geysermc.geyser.util.MinecraftKey;
++import org.geysermc.mcprotocollib.protocol.data.ProtocolState;
++import org.geysermc.mcprotocollib.protocol.packet.common.serverbound.ServerboundCustomPayloadPacket;
++
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.Base64;
++import java.util.Set;
++
++/**
++ * Handles script messages from modded Bedrock clients, which carry custom payloads for the Java server.
++ * The packet holds the channel id, and the payload as base64.
++ */
++@Translator(packet = ScriptMessagePacket.class)
++public class BedrockScriptMessageTranslator extends PacketTranslator<ScriptMessagePacket> {
++
++    @Override
++    public void translate(GeyserSession session, ScriptMessagePacket packet) {
++        if (!session.getGeyser().config().java().sendCustomPackets()) {
++            // Vanilla clients do not send this packet, and with forwarding turned off we do not use it either
++            session.disconnect("Client tried to send unused packet ScriptMessagePacket!");
++            return;
++        }
++
++        String channel = packet.getChannel();
++        if (PluginChannelCache.REGISTER_CHANNEL.equals(channel)) {
++            registerChannels(session, packet.getMessage());
++            return;
++        }
++
++        if (!session.getPluginChannelCache().isRegistered(channel)) {
++            return;
++        }
++
++        byte[] data;
++        try {
++            data = Base64.getDecoder().decode(packet.getMessage());
++        } catch (IllegalArgumentException e) {
++            session.getGeyser().getLogger().debug("Bedrock client sent invalid base64 on channel " + channel);
++            return;
++        }
++
++        if (data.length > PluginChannelCache.MAX_PAYLOAD_BYTES) {
++            return;
++        }
++
++        session.sendDownstreamPacket(new ServerboundCustomPayloadPacket(MinecraftKey.key(channel), data), ProtocolState.GAME);
++    }
++
++    private void registerChannels(GeyserSession session, String requested) {
++        PluginChannelCache cache = session.getPluginChannelCache();
++        cache.announce();
++
++        Set<String> added = cache.register(Arrays.asList(requested.split("\n")));
++        if (added.isEmpty()) {
++            return;
++        }
++
++        // Java Edition clients tell the server which channels they listen on, separated by a null byte
++        Key register = MinecraftKey.key("register");
++        byte[] data = String.join("\0", added).getBytes(StandardCharsets.UTF_8);
++        session.sendDownstreamPacket(new ServerboundCustomPayloadPacket(register, data), ProtocolState.GAME);
++    }
++}
+diff --git a/core/src/main/java/org/geysermc/geyser/translator/protocol/java/JavaCustomPayloadTranslator.java b/core/src/main/java/org/geysermc/geyser/translator/protocol/java/JavaCustomPayloadTranslator.java
+index 0e74f35..1dfc197 100644
+--- a/core/src/main/java/org/geysermc/geyser/translator/protocol/java/JavaCustomPayloadTranslator.java
++++ b/core/src/main/java/org/geysermc/geyser/translator/protocol/java/JavaCustomPayloadTranslator.java
+@@ -28,6 +28,7 @@ package org.geysermc.geyser.translator.protocol.java;
+ import com.google.common.base.Charsets;
+ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
++import org.cloudburstmc.protocol.bedrock.packet.ScriptMessagePacket;
+ import org.cloudburstmc.protocol.bedrock.packet.TransferPacket;
+ import org.cloudburstmc.protocol.bedrock.packet.UnknownPacket;
+ import org.geysermc.cumulus.Forms;
+@@ -42,12 +43,14 @@ import org.geysermc.geyser.GeyserImpl;
+ import org.geysermc.geyser.GeyserLogger;
+ import org.geysermc.geyser.api.network.AuthType;
+ import org.geysermc.geyser.session.GeyserSession;
++import org.geysermc.geyser.session.cache.PluginChannelCache;
+ import org.geysermc.geyser.translator.protocol.PacketTranslator;
+ import org.geysermc.geyser.translator.protocol.Translator;
+ import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundCustomPayloadPacket;
+ import org.geysermc.mcprotocollib.protocol.packet.common.serverbound.ServerboundCustomPayloadPacket;
+ 
+ import java.nio.charset.StandardCharsets;
++import java.util.Base64;
+ 
+ @Translator(packet = ClientboundCustomPayloadPacket.class)
+ public class JavaCustomPayloadTranslator extends PacketTranslator<ClientboundCustomPayloadPacket> {
+@@ -55,12 +58,13 @@ public class JavaCustomPayloadTranslator extends PacketTranslator<ClientboundCus
+ 
+     @Override
+     public void translate(GeyserSession session, ClientboundCustomPayloadPacket packet) {
++        String channel = packet.getChannel().asString();
++
+         if (session.getGeyser().config().java().authType() != AuthType.FLOODGATE) {
++            forwardToBedrock(session, channel, packet.getData());
+             return;
+         }
+ 
+-        String channel = packet.getChannel().asString();
+-
+         if (channel.equals(Constants.PLUGIN_MESSAGE)) {
+             ByteBuf buf = Unpooled.wrappedBuffer(packet.getData());
+             ErosionPacket<?> erosionPacket = Packets.decode(buf);
+@@ -146,6 +150,33 @@ public class JavaCustomPayloadTranslator extends PacketTranslator<ClientboundCus
+ 
+                 session.sendUpstreamPacket(toSend);
+             });
++            default -> forwardToBedrock(session, channel, packet.getData());
++        }
++    }
++
++    /**
++     * Passes a custom payload from the Java server on to the Bedrock client.
++     * This only happens if enabled in the config, the client announced that it can receive them,
++     * and the channel is not one that Geyser uses itself.
++     */
++    private static void forwardToBedrock(GeyserSession session, String channel, byte[] data) {
++        if (!session.getGeyser().config().java().sendCustomPackets()) {
++            return;
+         }
++
++        if (!session.getPluginChannelCache().isAnnounced() || PluginChannelCache.isBlocked(channel)) {
++            return;
++        }
++
++        if (data.length > PluginChannelCache.MAX_PAYLOAD_BYTES) {
++            return;
++        }
++
++        session.ensureInEventLoop(() -> {
++            ScriptMessagePacket toSend = new ScriptMessagePacket();
++            toSend.setChannel(channel);
++            toSend.setMessage(Base64.getEncoder().encodeToString(data));
++            session.sendUpstreamPacket(toSend);
++        });
+     }
+ }

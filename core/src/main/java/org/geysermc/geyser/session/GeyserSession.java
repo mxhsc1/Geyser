@@ -184,6 +184,7 @@ import org.geysermc.geyser.session.cache.FormCache;
 import org.geysermc.geyser.session.cache.InputCache;
 import org.geysermc.geyser.session.cache.LodestoneCache;
 import org.geysermc.geyser.session.cache.PistonCache;
+import org.geysermc.geyser.session.cache.PluginChannelCache;
 import org.geysermc.geyser.session.cache.PreferencesCache;
 import org.geysermc.geyser.session.cache.SkullCache;
 import org.geysermc.geyser.session.cache.StructureBlockCache;
@@ -313,6 +314,7 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
     private final InputCache inputCache;
     private final LodestoneCache lodestoneCache;
     private final PistonCache pistonCache;
+    private final PluginChannelCache pluginChannelCache = new PluginChannelCache();
     private final PreferencesCache preferencesCache;
     @Accessors(fluent = true)
     private final JavaRegistryProvider javaRegistries;
