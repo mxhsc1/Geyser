@@ -79,6 +79,7 @@ import org.geysermc.geyser.util.CooldownUtils;
 import org.geysermc.geyser.util.EntityUtils;
 import org.geysermc.geyser.util.InteractionResult;
 import org.geysermc.geyser.util.InventoryUtils;
+import org.geysermc.geyser.util.MathUtils;
 import org.geysermc.geyser.util.SoundUtils;
 import org.geysermc.mcprotocollib.protocol.data.game.Holder;
 import org.geysermc.mcprotocollib.protocol.data.game.entity.player.GameMode;
@@ -333,7 +334,15 @@ public class BedrockInventoryTransactionTranslator extends PacketTranslator<Inve
                         if (packet.getItemInHand() != null) {
                             ItemDefinition definition = packet.getItemInHand().getDefinition();
                             // Otherwise boats will not be able to be placed in survival and buckets, lily pads, frogspawn, and glass bottles won't work on mobile
-                            if (item instanceof BoatItem || item == Items.LILY_PAD || item == Items.FROGSPAWN) {
+                            if (item instanceof BoatItem) {
+                                // The Java server places the boat wherever its own raytrace lands, so aim at the point
+                                // that was actually clicked. The interact rotation can be a tick behind this packet.
+                                Vector3f target = Vector3f.from(cursorX, cursorY, cursorZ)
+                                        .add(packetBlockPosition.getX(), packetBlockPosition.getY(), packetBlockPosition.getZ())
+                                        // Nudge into the block so that clicks on an edge don't slip past it
+                                        .sub(Direction.getUntrusted(packet, InventoryTransactionPacket::getBlockFace).getUnitVector().toFloat().mul(0.01f));
+                                useItem(session, packet, blockState.javaId(), target);
+                            } else if (item == Items.LILY_PAD || item == Items.FROGSPAWN) {
                                 useItem(session, packet, blockState.javaId(), true);
                             } else if (item == Items.GLASS_BOTTLE) {
                                 Block block = blockState.block();
@@ -455,7 +464,8 @@ public class BedrockInventoryTransactionTranslator extends PacketTranslator<Inve
                             }
                         }
 
-                        session.useItem(Hand.MAIN_HAND);
+                        // Boats aimed at water arrive here without a block; use where a touch player tapped
+                        session.useItem(Hand.MAIN_HAND, inventory.getItemInHand().asItem() instanceof BoatItem);
 
                         session.getBundleCache().awaitRelease();
 
@@ -628,6 +638,33 @@ public class BedrockInventoryTransactionTranslator extends PacketTranslator<Inve
     }
 
     private boolean useItem(GeyserSession session, InventoryTransactionPacket packet, int blockState, boolean useTouchRotation) {
+        if (!prepareUseItem(session, packet, blockState)) {
+            return false;
+        }
+
+        session.useItem(Hand.MAIN_HAND, useTouchRotation);
+        return true;
+    }
+
+    /**
+     * Uses the held item while looking from the Java eye position towards the target.
+     */
+    private void useItem(GeyserSession session, InventoryTransactionPacket packet, int blockState, Vector3f target) {
+        if (!prepareUseItem(session, packet, blockState)) {
+            return;
+        }
+
+        SessionPlayerEntity player = session.getPlayerEntity();
+        Vector3f offset = target.sub(player.position().up(session.getEyeHeight()));
+        float yaw = (float) Math.toDegrees(Math.atan2(-offset.getX(), offset.getZ()));
+        float pitch = (float) -Math.toDegrees(Math.atan2(offset.getY(), Math.hypot(offset.getX(), offset.getZ())));
+        // Java yaw is not wrapped to -180..180
+        yaw = player.getJavaYaw() + MathUtils.wrapDegrees(yaw - player.getJavaYaw());
+
+        session.useItem(Hand.MAIN_HAND, yaw, pitch);
+    }
+
+    private boolean prepareUseItem(GeyserSession session, InventoryTransactionPacket packet, int blockState) {
         // Update the player's inventory to remove any items added by the client itself
         PlayerInventory playerInventory = session.getPlayerInventory();
         int heldItemSlot = playerInventory.getOffsetForHotbar(packet.getHotbarSlot());
@@ -662,7 +699,6 @@ public class BedrockInventoryTransactionTranslator extends PacketTranslator<Inve
             }
         }
 
-        session.useItem(Hand.MAIN_HAND, useTouchRotation);
         return true;
     }
 

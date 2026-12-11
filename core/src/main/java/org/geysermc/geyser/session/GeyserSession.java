@@ -1644,6 +1644,19 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
      * Convenience method to reduce amount of duplicate code. Sends ServerboundUseItemPacket.
      */
     public void useItem(Hand hand, boolean useTouchRotation) {
+        float yaw = playerEntity.getJavaYaw(), pitch = playerEntity.getPitch();
+        if (useTouchRotation) { // Only use touch rotation when we actually needed to, resolve https://github.com/GeyserMC/Geyser/issues/5704
+            yaw = playerEntity.getBedrockInteractRotation().getY();
+            pitch = playerEntity.getBedrockInteractRotation().getX();
+        }
+
+        useItem(hand, yaw, pitch);
+    }
+
+    /**
+     * Sends ServerboundUseItemPacket with an explicit rotation. The Java server raytraces along this rotation.
+     */
+    public void useItem(Hand hand, float yaw, float pitch) {
         if (playerEntity.getFlag(EntityFlag.USING_ITEM)) {
             return;
         }
@@ -1651,12 +1664,6 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
         // When the player is using something else, they stop using the shield.
         if (playerEntity.getFlag(EntityFlag.BLOCKING)) {
             disableBlocking();
-        }
-
-        float yaw = playerEntity.getJavaYaw(), pitch = playerEntity.getPitch();
-        if (useTouchRotation) { // Only use touch rotation when we actually needed to, resolve https://github.com/GeyserMC/Geyser/issues/5704
-            yaw = playerEntity.getBedrockInteractRotation().getY();
-            pitch = playerEntity.getBedrockInteractRotation().getX();
         }
 
         sendDownstreamGamePacket(new ServerboundUseItemPacket(hand, worldCache.nextPredictionSequence(), yaw, pitch));
